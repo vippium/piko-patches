@@ -14,63 +14,79 @@ import app.crimera.patches.instagram.utils.Constants.ADD_REEL_BTN_OVERFLOW_MENU_
 import app.crimera.patches.instagram.utils.Constants.COMPATIBILITY_INSTAGRAM
 import app.crimera.patches.instagram.utils.Constants.FRAGMENT_ACTIVITY
 import app.morphe.patcher.Fingerprint
+import app.morphe.patcher.InstructionLocation.MatchAfterImmediately
+import app.morphe.patcher.InstructionLocation.MatchAfterWithin
 import app.morphe.patcher.extensions.InstructionExtensions.addInstructions
-import app.morphe.patcher.extensions.InstructionExtensions.getInstruction
-import app.morphe.patcher.patch.bytecodePatch
-import app.morphe.util.indexOfFirstInstruction
-import app.morphe.util.registersUsed
+import app.morphe.patcher.fieldAccess
+import app.morphe.patcher.newInstance
+import app.morphe.patcher.patch.patch
+import app.morphe.patcher.string
+import app.morphe.patcher.util.p0Register
 import com.android.tools.smali.dexlib2.Opcode
+import com.android.tools.smali.dexlib2.iface.instruction.OneRegisterInstruction
+import com.android.tools.smali.dexlib2.iface.reference.FieldReference
 
 internal object ClipsItemStateToStringFingerprint : Fingerprint(
     name = "toString",
     strings = listOf("ClipsItemState(lastUserPausedPositionMs="),
 )
 
+// Static reel menu builder parameters.
+private const val REEL_MENU_STATE_PARAMETER = 2
+private const val REEL_MENU_MEDIA_PARAMETER = 3
+private const val REEL_MENU_CONTROLLER_PARAMETER = 4
+
+/**
+ * Builds the reel overflow menu, where the carousel state is read for the menu options.
+ */
+private fun reelMenuBuilderFingerprint(mediaExtraDataField: FieldReference) = Fingerprint(
+    classFingerprint = AddReelButtonFingerprint,
+    strings = listOf("reels"),
+    filters = listOf(
+        string("ClipsOrganicMediaItemViewMoreOptionsController"),
+        // Menu builder.
+        newInstance("L", location = MatchAfterImmediately()),
+        fieldAccess(reference = mediaExtraDataField, opcode = Opcode.IGET_OBJECT),
+        newInstance("Ljava/util/ArrayList;", location = MatchAfterWithin(1)),
+    ),
+)
+
 @Suppress("unused")
 val hookReelOverflowMenuButton =
-    bytecodePatch(
+    patch(
         description = "This patch hooks reel overflow button list adder",
     ) {
         dependsOn(reelsOverflowMenuButtonEntity, decoderEntity)
         compatibleWith(COMPATIBILITY_INSTAGRAM)
         execute {
-            AddReelButtonFingerprint.method.apply {
-                val classDef = AddReelButtonFingerprint.classDef
-                val classFields = classDef.fields
+            val appActivityField = AddReelButtonFingerprint.originalClassDef.fields.single { it.type == FRAGMENT_ACTIVITY }
+            val mediaExtraDataField =
+                ClipsItemStateToStringFingerprint.originalClassDef.fields.single { it.type == MEDIA_ADD_INFO_CLASS_NAME }
 
-                val appActivityField = classFields.first { it.type == FRAGMENT_ACTIVITY }
+            val reelMenuBuilder = reelMenuBuilderFingerprint(mediaExtraDataField)
+            reelMenuBuilder.method.apply {
+                val builderRegister = reelMenuBuilder.instructionMatches[1].getInstruction<OneRegisterInstruction>().registerA
+                val insertionIndex = reelMenuBuilder.instructionMatches[2].index
+                val controllerParameter = p0Register + REEL_MENU_CONTROLLER_PARAMETER
+                val mediaParameter = p0Register + REEL_MENU_MEDIA_PARAMETER
+                val stateParameter = p0Register + REEL_MENU_STATE_PARAMETER
 
-                // Find the field that holds the MEDIA_ADD_INFO object on the reel controller.
-                // This is the same class used by the feed hook to get CURRENT_MEDIA_FIELD.
-                val mediaExtraDataField = ClipsItemStateToStringFingerprint.classDef.fields.first { it.type == MEDIA_ADD_INFO_CLASS_NAME }
-
-                val selfClassRegister = getInstruction(indexOfFirstInstruction(Opcode.MOVE_OBJECT_FROM16)).registersUsed[0]
-                val buttonAdderInstanceRegister = getInstruction(indexOfFirstInstruction(Opcode.NEW_INSTANCE)).registersUsed[0]
-
-                val sPutIndex = indexOfFirstInstruction(Opcode.SPUT)
-                val mediaObjectFromParameterIndex = indexOfFirstInstruction(sPutIndex, Opcode.MOVE_OBJECT_FROM16)
-                val mediaObjectRegister = getInstruction(mediaObjectFromParameterIndex).registersUsed[0]
-
-                // freeRegisterOne is used for scratch — it's set by CONST_4 after our injection
-                // point so it's safe to clobber before that instruction runs.
-                val freeRegisterOne =
-                    getInstruction(
-                        indexOfFirstInstruction(mediaObjectFromParameterIndex, Opcode.CONST_4),
-                    ).registersUsed[0]
-
-                val freeRegisterTwo =
-                    getInstruction(
-                        indexOfFirstInstruction(mediaObjectFromParameterIndex, Opcode.SGET_OBJECT),
-                    ).registersUsed[0]
-
+                // Native overflow menus use index 0 when no carousel state is attached.
                 addInstructions(
-                    mediaObjectFromParameterIndex + 1,
+                    insertionIndex,
                     """
-                    move-object/from16 v$freeRegisterOne,p2
-                    iget-object v$freeRegisterOne, v$freeRegisterOne, $mediaExtraDataField
-                    iget v$freeRegisterOne, v$freeRegisterOne, $CURRENT_MEDIA_FIELD
-                    iget-object v$freeRegisterTwo, v$selfClassRegister, $appActivityField
-                    invoke-static {v$freeRegisterTwo,v$buttonAdderInstanceRegister,v$mediaObjectRegister,v$freeRegisterOne},$ADD_REEL_BTN_OVERFLOW_MENU_BUTTON_CLASS->includeCustomReelOverflowButtons(Landroid/content/Context;Ljava/lang/Object;Ljava/lang/Object;I)V
+                    move-object/from16 t0, v$controllerParameter
+                    iget-object t0, t0, $appActivityField
+                    move-object/from16 t1, v$mediaParameter
+                    move-object/from16 t2, v$stateParameter
+                    iget-object t2, t2, $mediaExtraDataField
+                    if-eqz t2, :piko_no_carousel_state
+                    iget t2, t2, $CURRENT_MEDIA_FIELD
+                    goto :piko_carousel_index_ready
+                    :piko_no_carousel_state
+                    const/4 t2, 0x0
+                    :piko_carousel_index_ready
+                    invoke-static {t0,v$builderRegister,t1,t2},$ADD_REEL_BTN_OVERFLOW_MENU_BUTTON_CLASS->includeCustomReelOverflowButtons(Landroid/content/Context;Ljava/lang/Object;Ljava/lang/Object;I)V
                     """.trimIndent(),
                 )
             }
